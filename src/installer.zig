@@ -480,10 +480,14 @@ fn fetchUrlWatched(gpa: std.mem.Allocator, client: *std.http.Client, url: []cons
 
 /// The last response's log line, and how each address of the host fared when it had to be chosen between.
 fn evidence(buf: []u8) []const u8 {
-    const head = last_fetch.describe(buf[0..@min(buf.len, 400)]);
+    // `head` is formatted into a buffer of its own: printing it back into `buf` would alias.
+    var head_buf: [400]u8 = undefined;
+    const head = last_fetch.describe(&head_buf);
     const note = connect.last_note.text();
-    if (note.len == 0) return head;
-    return std.mem.print(buf, "{s} [connect: {s}]", .{ head, std.mem.trimEnd(u8, note, "; ") }) catch head;
+    const n = @min(head.len, buf.len);
+    if (note.len != 0) if (std.mem.print(buf, "{s} [connect: {s}]", .{ head, std.mem.trimEnd(u8, note, "; ") })) |s| return s else |_| {};
+    @memcpy(buf[0..n], head[0..n]);
+    return buf[0..n];
 }
 
 /// A path on disk if there is one there, otherwise a product code to fetch from Blizzard.
