@@ -373,24 +373,34 @@ pub const Metainfo = struct {
 
 /// The Mac stub is a zip of an .app bundle, and its torrent is a separate compressed member
 /// rather than bytes sitting in the executable — so scanning the raw file finds nothing. Pull
-/// the member out before looking.
-fn torrentFromZip(gpa: std.mem.Allocator, zip: []const u8) ?[]u8 {
-    var at: usize = 0;
-    while (std.mem.indexOfPos(u8, zip, at, "PK\x03\x04")) |h| {
-        at = h + 4;
-        if (h + 30 > zip.len) break;
-        const method = std.mem.readInt(u16, zip[h + 8 ..][0..2], .little);
-        const csize = std.mem.readInt(u32, zip[h + 18 ..][0..4], .little);
-        const usize_ = std.mem.readInt(u32, zip[h + 22 ..][0..4], .little);
-        const name_len = std.mem.readInt(u16, zip[h + 26 ..][0..2], .little);
-        const extra_len = std.mem.readInt(u16, zip[h + 28 ..][0..2], .little);
-        const name_at = h + 30;
-        if (name_at + name_len > zip.len) break;
-        const name = zip[name_at..][0..name_len];
-        const data_at = name_at + name_len + extra_len;
-        if (data_at + csize > zip.len) continue;
-        if (!std.mem.endsWith(u8, name, ".torrent")) continue;
+/// the member out before looking. Blizzard writes the zip with data descriptors: the local
+/// headers carry zero sizes, and only the central directory has the real ones.
+fn memberFromZip(gpa: std.mem.Allocator, zip: []const u8, suffix: []const u8) ?[]u8 {
+    if (zip.len < 22) return null;
+    const eocd = std.mem.lastIndexOf(u8, zip, "PK\x05\x06") orelse return null;
+    if (eocd + 22 > zip.len) return null;
+    const entries = std.mem.readInt(u16, zip[eocd + 10 ..][0..2], .little);
+    var at: usize = std.mem.readInt(u32, zip[eocd + 16 ..][0..4], .little);
+    var i: usize = 0;
+    while (i < entries) : (i += 1) {
+        if (at + 46 > zip.len or !std.mem.eql(u8, zip[at..][0..4], "PK\x01\x02")) return null;
+        const method = std.mem.readInt(u16, zip[at + 10 ..][0..2], .little);
+        const csize = std.mem.readInt(u32, zip[at + 20 ..][0..4], .little);
+        const usize_ = std.mem.readInt(u32, zip[at + 24 ..][0..4], .little);
+        const name_len = std.mem.readInt(u16, zip[at + 28 ..][0..2], .little);
+        const extra_len = std.mem.readInt(u16, zip[at + 30 ..][0..2], .little);
+        const comment_len = std.mem.readInt(u16, zip[at + 32 ..][0..2], .little);
+        const local: usize = std.mem.readInt(u32, zip[at + 42 ..][0..4], .little);
+        if (at + 46 + name_len > zip.len) return null;
+        const name = zip[at + 46 ..][0..name_len];
+        at += 46 + @as(usize, name_len) + extra_len + comment_len;
+        if (!std.mem.endsWith(u8, name, suffix)) continue;
 
+        if (local + 30 > zip.len or !std.mem.eql(u8, zip[local..][0..4], "PK\x03\x04")) continue;
+        const lname = std.mem.readInt(u16, zip[local + 26 ..][0..2], .little);
+        const lextra = std.mem.readInt(u16, zip[local + 28 ..][0..2], .little);
+        const data_at = local + 30 + @as(usize, lname) + lextra;
+        if (data_at + csize > zip.len) continue;
         const src = zip[data_at..][0..csize];
         if (method == 0) return gpa.dupe(u8, src) catch null;
         if (method != 8) continue;
@@ -407,10 +417,16 @@ fn torrentFromZip(gpa: std.mem.Allocator, zip: []const u8) ?[]u8 {
 /// Find and decode the torrent a downloader stub carries. Accepts a Windows .exe (bencode inside
 /// the image), a Mac .zip (a `.torrent` member in the .app bundle), or a plain .torrent.
 pub fn fromStub(gpa: std.mem.Allocator, stub: []const u8) !Metainfo {
-    const exe = if (std.mem.startsWith(u8, stub, "PK\x03\x04"))
-        torrentFromZip(gpa, stub) orelse return Error.NoTorrent
+    const is_zip = std.mem.startsWith(u8, stub, "PK\x03\x04");
+    const exe = if (is_zip)
+        memberFromZip(gpa, stub, ".torrent") orelse return Error.NoTorrent
     else
         stub;
+    // The Mac stub keeps its access token in a member of its own, beside the torrent.
+    const token = if (is_zip)
+        if (memberFromZip(gpa, stub, ".cookie")) |c| findToken(c) else null
+    else
+        findToken(exe);
     // Every one of these starts its dictionary with the announce key; scanning for that is more
     // robust than trusting a section layout that varies between the Windows and Mac stubs.
     var search: usize = 0;
@@ -485,7 +501,7 @@ pub fn fromStub(gpa: std.mem.Allocator, stub: []const u8) !Metainfo {
             .files = try files.toOwnedSlice(gpa),
             .total = total,
             .infohash = ih,
-            .token = findToken(exe),
+            .token = token,
         };
     }
     return Error.NoTorrent;
