@@ -1,6 +1,6 @@
 .{
     .name = .blizzard_legacy_dl,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .dependencies = .{
         .libd2 = .{
             .url = "git+https://github.com/jaenster/libd2?ref=v0.7.0#89db01dffcead00f860e46a5d3497e85e65ac666",
